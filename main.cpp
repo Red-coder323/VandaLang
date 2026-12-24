@@ -84,6 +84,7 @@ int build(std::string inputst, std::string outputst) {
         {"i128", builder.getInt128Ty()},
         {"void", builder.getVoidTy()}
     };
+    std::unordered_map<std::string, llvm::AllocaInst*> vars = {};
 
     std::string line;
     std::string full;
@@ -118,16 +119,14 @@ int build(std::string inputst, std::string outputst) {
     };
     std::vector<Context> contexts;
 
-    std::unordered_map<std::string, llvm::AllocaInst*> vars = {};
-
     std::unordered_map<std::string, std::function<int(std::vector<std::string>)>> opcode = {
         {"print", [&](std::vector<std::string> args){
-            if (!mainsw) {
+            if (!mainsw) { // Stops operations when there's no main function
                 error(0, "No main function was declared in the source code.");
                 return 1;
             }
-            args.erase(args.begin());
-            if (!printfsw) {
+            args.erase(args.begin()); // Removes the opcode "print"
+            if (!printfsw) { // Declares the printf function if it was used the first time
                 printfsw = true;
                 printF = llvm::Function::Create(
                     llvm::FunctionType::get(
@@ -139,13 +138,41 @@ int build(std::string inputst, std::string outputst) {
                 );
             }
             
-            std::vector<llvm::Value *> buffer;
-            std::string format;
+            std::vector<llvm::Value *> buffer; // inputs
+            std::string format; // fmt
 
             for (std::string &a : args) {
-                if (!a.empty() && (a[0] == '\'' || a[0] == '"') && a[0] == a.back()) {
+                if (!a.empty() && (a[0] == '\'' || a[0] == '"') && a[0] == a.back()) { // Means it's a string
                     format += "%s";
                     buffer.push_back(builder.CreateGlobalString(a.substr(1, a.size() - 2)));
+                } else if (!a.empty()) { // Means it's a variable
+                    auto it = vars.find(a);
+                    if (it == vars.end()) {
+                        error(fl_num[num], "Undeclared variable: `" + a + "`.");
+                        return 1;
+                    }
+                    
+                    auto sw = it->second->getAllocatedType();
+                    if (sw == builder.getInt1Ty() || sw == builder.getInt32Ty()) {
+                        format += "%d";
+                        llvm::Value* value = builder.CreateLoad(sw, it->second);
+                        buffer.push_back(value);
+                    } else if (sw == builder.getInt8Ty()) {
+                        format += "%hhd";
+                        llvm::Value* value = builder.CreateLoad(sw, it->second);
+                        buffer.push_back(value);
+                    } else if (sw == builder.getInt16Ty()) {
+                        format += "%hd";
+                        llvm::Value* value = builder.CreateLoad(sw, it->second);
+                        buffer.push_back(value);
+                    } else if (sw == builder.getInt64Ty()) {
+                        format += "%ld";
+                        llvm::Value* value = builder.CreateLoad(sw, it->second);
+                        buffer.push_back(value);
+                    } else if (sw == builder.getInt128Ty()) {
+                        format += "%s";
+                        // How
+                    }
                 }
             }
             llvm::Value *fmt = builder.CreateGlobalString(format);
@@ -309,21 +336,9 @@ int build(std::string inputst, std::string outputst) {
                     return 1;
                 }
 
-                auto *constant = llvm::ConstantInt::get(context, number);
-
-                constant = llvm::cast<llvm::ConstantInt>(
-                    llvm::ConstantExpr::getTrunc(constant, builder.GetInsertBlock()->getParent()->getReturnType())
-                );
-
-                llvm::AllocaInst* var = builder.CreateAlloca(
-                    it->second,
-                    nullptr,
-                    args[2]
-                );
-
+                llvm::AllocaInst* var = builder.CreateAlloca(it->second, nullptr, args[2]);
                 vars[args[2]] = var;
-
-                builder.CreateStore(constant, var);
+                builder.CreateStore(llvm::ConstantInt::get(it->second, number), var);
             }
 
             return 0;
@@ -341,20 +356,14 @@ int build(std::string inputst, std::string outputst) {
                 return 1;
             }
 
-            llvm::APInt number(it->second->getAllocatedType(), 0);
+            llvm::APInt number(it->second->getAllocatedType()->getIntegerBitWidth(), 0);
 
             if (llvm::StringRef(args[2]).getAsInteger(10, number)) {
                 error(fl_num[num], "Invalid integer literal.");
                 return 1;
             }
 
-            auto *constant = llvm::ConstantInt::get(context, number);
-
-            constant = llvm::cast<llvm::ConstantInt>(
-                llvm::ConstantExpr::getTrunc(constant, builder.GetInsertBlock()->getParent()->getReturnType())
-            );
-
-            builder.CreateStore(constant, it->second);
+            builder.CreateStore(llvm::ConstantInt::get(it->second->getAllocatedType(), number), it->second);
             return 0;
         }}
     };
@@ -385,8 +394,8 @@ int build(std::string inputst, std::string outputst) {
                     q = c;
                 }
                 t += c;
-            } else if (instr && c == '\\') {
-                switch(ln[i+1]) {
+            } else if (instr && c == '\\' && i + 1 < ln.size()) {
+                switch(ln[++i]) {
                     case '0':
                         t += '\0';
                         break;
@@ -435,6 +444,7 @@ int build(std::string inputst, std::string outputst) {
             continue;
         }
 
+        
         auto it = opcode.find(toks[0]);
 
         if (it == opcode.end()) {
@@ -442,6 +452,10 @@ int build(std::string inputst, std::string outputst) {
             return 1;
         }
 
+        if (!builder.GetInsertBlock() && toks[0] != "fn" && toks[0] != "let") {
+            error(fl_num[num], "`" + toks[0] + "` must be inside a function.");
+            return 1;
+        }
         int excode = it->second(toks);
         if (excode)
             return excode;

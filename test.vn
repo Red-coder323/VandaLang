@@ -1,4 +1,6 @@
 fn int main
-	print "Hello world!\n"
+	let int a
+	set a -1
+	print a '\n'
 	return 0
 end
